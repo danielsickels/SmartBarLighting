@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { Bottle } from "../services/bottleService";
+import { useRef, useState } from "react";
+import { fetchBottle, type Bottle } from "../services/bottleService";
 import ActionButton from "./ActionButton";
 
 interface BottleDetailsProps
@@ -9,7 +9,26 @@ interface BottleDetailsProps
   onEdit?: () => void;
 }
 
+function BottlePhoto({ id, url, name }: { id: number; url: string; name: string }) {
+  const [displayUrl, setDisplayUrl] = useState(url);
+  const attemptedRefresh = useRef(false);
+
+  async function handleImageError(event: React.SyntheticEvent<HTMLImageElement>) {
+    const failed = event.currentTarget.src;
+    if (attemptedRefresh.current || !/^[^?#]*\/bottles\/photos\/read\?ticket=[^&]+$/.test(failed)) return;
+
+    // A filtered card can remount after its original ticket expires. Retry once
+    // so a missing photo or unavailable storage cannot cause a fetch loop.
+    attemptedRefresh.current = true;
+    const bottle = await fetchBottle(id);
+    if (bottle?.image_url) setDisplayUrl(bottle.image_url);
+  }
+
+  return <img src={displayUrl} alt={name} className="w-full h-full object-cover" onError={handleImageError} />;
+}
+
 const BottleDetails = ({
+  id,
   name,
   brand,
   flavor_profile,
@@ -48,11 +67,7 @@ const BottleDetails = ({
       {image_url && (
         <div className="flex justify-center mb-3 -mt-1">
           <div className="w-24 h-24 rounded-lg overflow-hidden border border-amber-500/30 bg-gray-800 flex-shrink-0">
-            <img
-              src={image_url}
-              alt={name}
-              className="w-full h-full object-cover"
-            />
+            <BottlePhoto key={image_url} id={id} url={image_url} name={name} />
           </div>
         </div>
       )}

@@ -1,69 +1,39 @@
 from logging.config import fileConfig
-from sqlalchemy import engine_from_config, pool
+
 from alembic import context
+from sqlalchemy import create_engine, pool
 
-# this is the Alembic Config object, which provides
-# access to the values within the .ini file in use.
+from app.db.base import Base
+from app.db.models import barcode_registry, bottle, draft_photo, recipe, spirit_type, user  # noqa: F401
+
 config = context.config
+if config.config_file_name and not config.attributes.get("connection"):
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
-# Interpret the config file for Python logging.
-if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
 
-from app.db.base import Base  # Ensure this points to the correct Base class
-from app.db.models.bottle import Bottle  # Import all models
-from app.db.models.recipe import Recipe  # Import Recipe model
-from app.db.models.spirit_type import SpiritType  # Import SpiritType model
-from app.db.models.shared_table import recipes_to_spirits
-from app.db.models.user import User
-
-target_metadata = Base.metadata
-
-def run_migrations_offline() -> None:
-    """Run migrations in 'offline' mode.
-
-    This configures the context with just a URL
-    and not an Engine, though an Engine is acceptable
-    here as well.  By skipping the Engine creation
-    we don't even need a DBAPI to be available.
-
-    Calls to context.execute() here emit the given string to the
-    script output.
-
-    """
+def configured_url():
     url = config.get_main_option("sqlalchemy.url")
-    context.configure(
-        url=url,
-        target_metadata=target_metadata,
-        literal_binds=True,
-        dialect_opts={"paramstyle": "named"},
-    )
+    if url:
+        return url
+    from app.core.settings import settings
+    return settings.DATABASE_URL
 
+
+def run_online(connection):
+    context.configure(connection=connection, target_metadata=Base.metadata)
     with context.begin_transaction():
         context.run_migrations()
 
-def run_migrations_online() -> None:
-    """Run migrations in 'online' mode.
-
-    In this scenario we need to create an Engine
-    and associate a connection with the context.
-
-    """
-    connectable = engine_from_config(
-        config.get_section(config.config_ini_section, {}),
-        prefix="sqlalchemy.",
-        poolclass=pool.NullPool,
-    )
-
-    with connectable.connect() as connection:
-        context.configure(
-            connection=connection, target_metadata=target_metadata
-        )
-
-        with context.begin_transaction():
-            context.run_migrations()
 
 if context.is_offline_mode():
-    run_migrations_offline()
+    context.configure(url=configured_url(), target_metadata=Base.metadata, literal_binds=True)
+    with context.begin_transaction():
+        context.run_migrations()
+elif config.attributes.get("connection") is not None:
+    run_online(config.attributes["connection"])
 else:
-    run_migrations_online()
+    engine = create_engine(configured_url(), poolclass=pool.NullPool)
+    with engine.begin() as conn:
+        if conn.dialect.name == "sqlite":
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+        run_online(conn)

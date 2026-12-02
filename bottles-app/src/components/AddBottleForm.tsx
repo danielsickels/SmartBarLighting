@@ -7,19 +7,22 @@ import {
   uploadBottleImage,
   Bottle,
   BottleImportResult,
+  BottlePhotoExpiredError,
 } from "../services/bottleService";
 import {
   lookupBarcode,
   registerBarcode,
   BarcodeLookupResponse,
+  BarcodeScan,
 } from "../services/barcodeService";
+import { prepareBottlePhoto } from "../lib/prepareBottlePhoto";
+import { resolveBottleFormFields, type BottleFormFields } from "../lib/bottleFormFields";
 import SpiritTypeSelect from "./SpiritTypeSelect";
 import BarcodeScanner from "./BarcodeScanner";
 import PageHeader from "./PageHeader";
 import ActionButton from "./ActionButton";
 import {
   fetchAllSpiritTypes,
-  addSpiritType,
   SpiritType,
 } from "../services/spiritTypeService";
 
@@ -43,452 +46,253 @@ const STEPS: Step[] = [
   { key: "review", label: "Review", icon: "✅", description: "Review & save" },
 ];
 
+type PhotoDraft = {
+  file: File;
+  analyze: boolean;
+  preview: string | null;
+  stored: { objectName: string; url: string } | null;
+  stage: "uploading" | "uploadError" | "analyzing" | "analysisError" | "ready";
+  error?: string;
+  analysis?: BottleImportResult;
+};
+
 const AddBottleForm = ({ editBottle, onEditComplete }: AddBottleFormProps) => {
-  // Form fields
-  const [name, setName] = useState("");
-  const [brand, setBrand] = useState("");
-  const [flavorProfile, setFlavorProfile] = useState("");
-  const [spiritType, setSpiritType] = useState<SpiritType | null>(null);
-  const [capacity, setCapacity] = useState<number | "">("");
-
-  // Current step (for the slider)
-  const [currentStep, setCurrentStep] = useState<StepKey>("scan");
+  const [edits, setEdits] = useState<Partial<BottleFormFields>>(() => editBottle ? {
+    name: editBottle.name, brand: editBottle.brand ?? "", flavorProfile: editBottle.flavor_profile ?? "",
+    capacity: editBottle.capacity_ml ?? "", spiritType: editBottle.spirit_type ?? null,
+  } : {});
+  const [currentStep, setCurrentStep] = useState<StepKey>(editBottle ? "review" : "scan");
   const [showScanner, setShowScanner] = useState(false);
-  
-  // Barcode state
-  const [scannedBarcode, setScannedBarcode] = useState<string | null>(null);
-  const [barcodeFound, setBarcodeFound] = useState(false);
+  const [scan, setScan] = useState<BarcodeScan | null>(null);
   const [barcodeSkipped, setBarcodeSkipped] = useState(false);
-
-  // Photo import state
-  const [isAnalyzing, setIsAnalyzing] = useState(false);
-  const [isUploading, setIsUploading] = useState(false);
-  const [imagePreview, setImagePreview] = useState<string | null>(null);  // Local preview (base64)
-  const [uploadedImageUrl, setUploadedImageUrl] = useState<string | null>(null);  // MinIO URL
-  const [importResult, setImportResult] = useState<BottleImportResult | null>(null);
-  const [aiAnalysisSkipped, setAiAnalysisSkipped] = useState(false);
+  const [lookup, setLookup] = useState<BarcodeLookupResponse | null>(null);
+  const [lookupPending, setLookupPending] = useState(false);
+  const [lookupFailed, setLookupFailed] = useState(false);
+  const [shareProduct, setShareProduct] = useState(false);
+  const [photo, setPhoto] = useState<PhotoDraft | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+  const [cachedSpiritTypes, setCachedSpiritTypes] = useState<SpiritType[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const fileInputNoAiRef = useRef<HTMLInputElement>(null);
-
-  // Cache spirit types to avoid multiple fetches
-  const [cachedSpiritTypes, setCachedSpiritTypes] = useState<SpiritType[]>([]);
-
+  const lookupVersion = useRef(0);
+  const photoVersion = useRef(0);
+  const saving = useRef(false);
   const isEditMode = !!editBottle;
+  const scannedBarcode = scan?.rawValue || editBottle?.barcode || null;
+  const barcodeFound = !!lookup?.found;
+  const imagePreview = photo?.preview || editBottle?.image_url || null;
+  const importResult = photo?.analysis;
+  const aiAnalysisSkipped = !!photo?.stored && photo.stage === "ready" && !photo.analysis;
+  const busyPhoto = photo?.stage === "analyzing" || photo?.stage === "uploading";
+  const canShare = lookup?.kind === "product" && !!lookup.gtin && !barcodeFound;
+  const photoOptional = barcodeFound || lookupFailed || isEditMode;
+  const { name, brand, flavorProfile, capacity, spiritType } = resolveBottleFormFields(
+    edits, lookup?.data, importResult, cachedSpiritTypes,
+  );
 
-  // Fetch spirit types once on mount
   useEffect(() => {
-    const loadSpiritTypes = async () => {
-      try {
-        const types = await fetchAllSpiritTypes();
-        setCachedSpiritTypes(types);
-      } catch (error) {
-        console.error("Error fetching spirit types:", error);
-      }
+    let active = true;
+    fetchAllSpiritTypes().then(types => {
+      if (active) setCachedSpiritTypes(types);
+    }).catch(error => console.error("Error fetching spirit types:", error));
+    return () => {
+      active = false;
+      lookupVersion.current++;
+      photoVersion.current++;
     };
-    loadSpiritTypes();
   }, []);
 
-  // Check completion status for each step
-  const isStepComplete = (step: StepKey): boolean => {
-    switch (step) {
-      case "scan":
-        return !!scannedBarcode || barcodeSkipped;
-      case "photo":
-        // Photo is complete if: AI analyzed successfully OR AI was skipped but we have an image
-        return (!!imagePreview && importResult?.success === true) || (!!imagePreview && aiAnalysisSkipped);
-      case "review":
-        return !!name && !!spiritType && !!capacity;
-      default:
-        return false;
-    }
-  };
+  function editFields(change: Partial<BottleFormFields>) {
+    setEdits(current => ({ ...current, ...change }));
+  }
 
-  // Pre-fill form when editing (bypass the wizard in edit mode)
-  useEffect(() => {
-    if (editBottle) {
-      setName(editBottle.name);
-      setBrand(editBottle.brand || "");
-      setFlavorProfile(editBottle.flavor_profile || "");
-      setCapacity(editBottle.capacity_ml);
-      setCurrentStep("review");
-      
-      // Pre-fill spirit type
-      if (editBottle.spirit_type) {
-        setSpiritType({
-          id: editBottle.spirit_type.id,
-          name: editBottle.spirit_type.name,
-        });
-      }
-      
-      // Pre-fill image if exists (it's now a MinIO URL, not base64)
-      if (editBottle.image_url) {
-        setImagePreview(editBottle.image_url);
-        setUploadedImageUrl(editBottle.image_url);  // Already a MinIO URL
-        setImportResult({ success: true }); // Mark as already analyzed
-      }
-      
-      // Pre-fill barcode if exists
-      if (editBottle.barcode) {
-        setScannedBarcode(editBottle.barcode);
-        setBarcodeFound(true); // It was previously registered
-      } else {
-        setBarcodeSkipped(true); // No barcode means it was skipped
-      }
-    }
-  }, [editBottle]);
+  function clearBarcode() {
+    lookupVersion.current++;
+    setScan(null);
+    setBarcodeSkipped(false);
+    setLookup(null);
+    setLookupFailed(false);
+    setLookupPending(false);
+    setShareProduct(false);
+  }
 
-  // Handle barcode scan result
-  const handleBarcodeScan = useCallback(async (barcode: string) => {
+  function skipBarcode() {
+    clearBarcode();
+    setBarcodeSkipped(true);
+    setCurrentStep("photo");
+  }
+
+  async function handleBarcodeScan(value: BarcodeScan) {
+    const version = ++lookupVersion.current;
     setShowScanner(false);
-    setScannedBarcode(barcode);
-    
-    const toastId = toast.loading(`Looking up barcode: ${barcode}...`);
-    
+    setScan(value);
+    setBarcodeSkipped(false);
+    setLookupPending(true);
+    setLookupFailed(false);
+    setLookup(null);
+    setShareProduct(false);
     try {
-      const result: BarcodeLookupResponse = await lookupBarcode(barcode);
-      
+      const result = await lookupBarcode(value);
+      if (version !== lookupVersion.current) return;
+      setLookup(result);
       if (result.found && result.data) {
-        // Barcode found - pre-fill form with data
-        setName(result.data.name);
-        setBrand(result.data.brand || "");
-        setFlavorProfile(result.data.flavor_profile || "");
-        setCapacity(result.data.capacity_ml || "");
-        
-        // Try to match spirit type using cached data
-        if (result.data.spirit_type_name) {
-          const matchedType = cachedSpiritTypes.find(
-            (st) => st.name.toLowerCase() === result.data!.spirit_type_name!.toLowerCase()
-          );
-          if (matchedType) {
-            setSpiritType(matchedType);
-          }
-        }
-        
-        setBarcodeFound(true);
-        toast.success("✅ Bottle found in registry! Form pre-filled.", { id: toastId });
-        // Auto-advance to review since we have all data
+        toast.success("Product found. Review and save your bottle.");
         setCurrentStep("review");
-      } else {
-        // Barcode not in registry
-        setBarcodeFound(false);
-        toast.success(`Barcode scanned: ${barcode}`, { id: toastId });
-        // Guide to photo step
+      } else if (result.kind === "product") {
+        toast.success("Code read. This product is new to the catalog.");
         setCurrentStep("photo");
       }
-    } catch (error) {
-      console.error("Error looking up barcode:", error);
-      toast.error("Lookup failed, but barcode saved. Continue to photo.", { id: toastId });
-      setBarcodeFound(false);
-      setCurrentStep("photo");
+    } catch {
+      if (version === lookupVersion.current) setLookupFailed(true);
+    } finally {
+      if (version === lookupVersion.current) setLookupPending(false);
     }
-  }, [cachedSpiritTypes]);
+  }
 
-  // Handle photo file selection
-  const handleFileSelect = useCallback(
-    async (event: React.ChangeEvent<HTMLInputElement>) => {
-      const file = event.target.files?.[0];
-      if (!file) return;
+  function clearPhoto() {
+    photoVersion.current++;
+    setPhoto(null);
+  }
 
-      if (!file.type.startsWith("image/")) {
-        toast.error("Please select an image file");
-        return;
+  async function analyzePhoto(draft: PhotoDraft, version: number) {
+    if (!draft.stored) return;
+    setPhoto({ ...draft, stage: "analyzing", error: undefined });
+    try {
+      const analysis = await importBottleFromImage(draft.stored.objectName);
+      if (version !== photoVersion.current) return;
+      if (!analysis.success) throw new Error(analysis.error || "Label analysis failed.");
+      setPhoto({ ...draft, stage: "ready", analysis, error: undefined });
+      setCurrentStep(step => step === "photo" ? "review" : step);
+    } catch (error) {
+      if (version !== photoVersion.current) return;
+      setPhoto({ ...draft, stage: "analysisError",
+        error: error instanceof Error ? error.message : "Label analysis failed." });
+    }
+  }
+
+  async function uploadPhoto(file: File, analyze: boolean, retryDraft?: PhotoDraft) {
+    const version = ++photoVersion.current;
+    const draft: PhotoDraft = {
+      file, analyze, preview: retryDraft?.preview ?? null, analysis: retryDraft?.analysis,
+      stored: null, stage: "uploading",
+    };
+    setPhoto({ ...draft });
+    try {
+      draft.preview ??= await prepareBottlePhoto(file);
+      if (version !== photoVersion.current) return;
+      setPhoto({ ...draft });
+      const result = await uploadBottleImage(draft.preview.slice(draft.preview.indexOf(",") + 1));
+      if (version !== photoVersion.current) return;
+      if (!result.success || !result.url || !result.object_name) {
+        throw new Error(result.error || "Photo upload failed.");
       }
-
-      if (file.size > 10 * 1024 * 1024) {
-        toast.error("Image must be less than 10MB");
-        return;
+      draft.stored = { objectName: result.object_name, url: result.url };
+      if (analyze && !draft.analysis) {
+        await analyzePhoto(draft, version);
+      } else {
+        setPhoto({ ...draft, stage: "ready" });
+        setCurrentStep(step => step === "photo" ? "review" : step);
       }
+    } catch (error) {
+      if (version !== photoVersion.current) return;
+      setPhoto({ ...draft, stage: "uploadError",
+        error: error instanceof Error ? error.message : "Photo upload failed." });
+    }
+  }
 
-      const reader = new FileReader();
-      reader.onloadend = async () => {
-        const base64 = reader.result as string;
-        const base64Data = base64.split(",")[1];
+  function handleFileSelect(event: React.ChangeEvent<HTMLInputElement>, analyze: boolean) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (file) void uploadPhoto(file, analyze);
+  }
 
-        setImagePreview(base64);
-        setIsAnalyzing(true);
-        setIsUploading(true);
-        setImportResult(null);
-        setUploadedImageUrl(null);
-
-        const toastId = toast.loading("🔍 AI is analyzing your bottle...");
-
-        try {
-          const uploadPromise = uploadBottleImage(base64Data);
-          
-          const aiResult = await importBottleFromImage(base64Data);
-          setImportResult(aiResult);
-          
-          const uploadResult = await uploadPromise;
-          
-          if (uploadResult.success && uploadResult.url) {
-            setUploadedImageUrl(uploadResult.url);
-          } else {
-            console.error("Image upload failed:", uploadResult.error);
-          }
-
-          if (aiResult.success) {
-            setName(aiResult.name || "");
-            setBrand(aiResult.brand || "");
-            setFlavorProfile(aiResult.flavor_profile || "");
-            setCapacity(aiResult.capacity_ml || "");
-
-            if (aiResult.spirit_type) {
-              // Use cached spirit types instead of fetching again
-              const matchedType = cachedSpiritTypes.find(
-                (st) => st.name.toLowerCase() === aiResult.spirit_type!.toLowerCase()
-              );
-
-              if (matchedType) {
-                setSpiritType(matchedType);
-              } else {
-                try {
-                  const newType = await addSpiritType({ name: aiResult.spirit_type });
-                  setSpiritType(newType);
-                  // Update cache with new type
-                  setCachedSpiritTypes(prev => [...prev, newType]);
-                  toast.success(`Created new spirit type: ${aiResult.spirit_type}`);
-                } catch {
-                  toast.error(`Spirit type "${aiResult.spirit_type}" not found. Please select manually.`);
-                }
-              }
-            }
-
-            toast.success("✨ Analysis complete! Review the details.", { id: toastId });
-            // Auto-advance to review
-            setCurrentStep("review");
-          } else {
-            toast.error(aiResult.error || "Failed to analyze bottle", { id: toastId });
-          }
-        } catch (error) {
-          console.error("Error analyzing bottle:", error);
-          setImportResult({
-            success: false,
-            error: error instanceof Error ? error.message : "Failed to analyze bottle image",
-          });
-          toast.error(
-            error instanceof Error ? error.message : "Failed to analyze bottle image",
-            { id: toastId }
-          );
-        } finally {
-          setIsAnalyzing(false);
-          setIsUploading(false);
-        }
-      };
-      reader.readAsDataURL(file);
-    },
-    [cachedSpiritTypes]
-  );
-
-  // Handle photo file selection WITHOUT AI analysis
-  const handleFileSelectNoAi = useCallback(
-    async (event: React.ChangeEvent<HTMLInputElement>) => {
-      const file = event.target.files?.[0];
-      if (!file) return;
-
-      if (!file.type.startsWith("image/")) {
-        toast.error("Please select an image file");
-        return;
-      }
-
-      if (file.size > 10 * 1024 * 1024) {
-        toast.error("Image must be less than 10MB");
-        return;
-      }
-
-      const reader = new FileReader();
-      reader.onloadend = async () => {
-        const base64 = reader.result as string;
-        const base64Data = base64.split(",")[1];
-        
-        setImagePreview(base64);
-        setAiAnalysisSkipped(true);
-        setImportResult(null);
-        setIsUploading(true);
-        setUploadedImageUrl(null);
-
-        const toastId = toast.loading("📸 Uploading photo...");
-
-        try {
-          // Upload image to MinIO
-          const uploadResult = await uploadBottleImage(base64Data);
-          
-          if (uploadResult.success && uploadResult.url) {
-            setUploadedImageUrl(uploadResult.url);
-            toast.success("📸 Photo uploaded! Fill in the details manually.", { id: toastId });
-          } else {
-            console.error("Image upload failed:", uploadResult.error);
-            toast.success("📸 Photo saved! Fill in the details manually.", { id: toastId });
-            // Continue even if upload fails - backend will handle base64
-          }
-        } catch (error) {
-          console.error("Error uploading image:", error);
-          toast.success("📸 Photo saved! Fill in the details manually.", { id: toastId });
-        } finally {
-          setIsUploading(false);
-          setCurrentStep("review");
-        }
-      };
-      reader.readAsDataURL(file);
-    },
-    []
-  );
-
-  const handleDrop = useCallback(
-    (event: React.DragEvent<HTMLDivElement>) => {
-      event.preventDefault();
-      const file = event.dataTransfer.files?.[0];
-      if (file && fileInputRef.current) {
-        const dataTransfer = new DataTransfer();
-        dataTransfer.items.add(file);
-        fileInputRef.current.files = dataTransfer.files;
-        handleFileSelect({
-          target: { files: dataTransfer.files },
-        } as React.ChangeEvent<HTMLInputElement>);
-      }
-    },
-    [handleFileSelect]
-  );
-
-  const handleDragOver = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+  function handleDrop(event: React.DragEvent<HTMLDivElement>, analyze: boolean) {
     event.preventDefault();
-  }, []);
+    const file = event.dataTransfer.files[0];
+    if (file) void uploadPhoto(file, analyze);
+  }
 
-  // Reset everything
-  const resetFlow = () => {
+  const handleScannerError = useCallback((error: string) => toast.error(error), []);
+  const handleScannerClose = useCallback(() => setShowScanner(false), []);
+
+  function resetFlow() {
+    clearBarcode();
+    clearPhoto();
+    setEdits({});
     setCurrentStep("scan");
     setShowScanner(false);
-    setScannedBarcode(null);
-    setBarcodeFound(false);
-    setBarcodeSkipped(false);
-    setIsAnalyzing(false);
-    setIsUploading(false);
-    setImagePreview(null);
-    setUploadedImageUrl(null);
-    setImportResult(null);
-    setAiAnalysisSkipped(false);
-    setName("");
-    setBrand("");
-    setFlavorProfile("");
-    setSpiritType(null);
-    setCapacity("");
-    if (fileInputRef.current) {
-      fileInputRef.current.value = "";
-    }
-    if (fileInputNoAiRef.current) {
-      fileInputNoAiRef.current.value = "";
-    }
-  };
+  }
 
-  // Clear just the barcode
-  const clearBarcode = () => {
-    setScannedBarcode(null);
-    setBarcodeFound(false);
-    setBarcodeSkipped(false);
-  };
+  function isStepComplete(step: StepKey) {
+    if (step === "scan") return !!scan || barcodeSkipped;
+    if (step === "photo") return !!photo?.stored || (photoOptional && !photo);
+    return !!name.trim() && !!spiritType && Number(capacity) > 0;
+  }
 
-  // Skip barcode scanning
-  const skipBarcode = () => {
-    setBarcodeSkipped(true);
-    setScannedBarcode(null);
-    goToStep("photo");
-  };
-
-  // Clear just the photo
-  const clearPhoto = () => {
-    setImagePreview(null);
-    setUploadedImageUrl(null);
-    setImportResult(null);
-    setAiAnalysisSkipped(false);
-    setIsUploading(false);
-    if (fileInputRef.current) {
-      fileInputRef.current.value = "";
-    }
-    if (fileInputNoAiRef.current) {
-      fileInputNoAiRef.current.value = "";
-    }
-  };
-
-  // Handle form submission
-  const handleSubmit = async () => {
-    // Validate required elements (barcode is optional if skipped)
-    // In edit mode, image is already saved with the bottle
-    // Photo is valid if: AI analyzed OR AI skipped with image
-    const hasValidPhoto = (imagePreview && importResult?.success) || (imagePreview && aiAnalysisSkipped);
-    if (!isEditMode && !hasValidPhoto) {
-      toast.error("Please capture a photo of the bottle");
+  async function handleSubmit() {
+    if (saving.current || busyPhoto || lookupPending) return;
+    if (!isEditMode && !photo?.stored && (photo || !photoOptional)) {
+      toast.error(photo ? "Retry the photo upload or remove the photo." : "Add a bottle photo before saving.");
       setCurrentStep("photo");
       return;
     }
-
-    if (!name || !spiritType || !capacity) {
-      toast.error("Please fill all required fields");
+    if (!name.trim() || !spiritType || !Number.isInteger(capacity) || Number(capacity) <= 0) {
+      toast.error("Enter a name, spirit type and a positive whole-number capacity.");
       return;
     }
 
-    // Use uploaded MinIO URL if available, otherwise fall back to base64 preview
-    // (backend will handle base64 upload if MinIO URL is not available)
-    const imageUrl = uploadedImageUrl || imagePreview || undefined;
-    
-    const bottleData = {
-      name,
-      brand: brand || "",
-      flavor_profile: flavorProfile || "",
-      spirit_type_id: spiritType.id,
-      capacity_ml: Number(capacity),
-      image_url: imageUrl,
-      barcode: scannedBarcode || undefined, // Will be undefined if skipped
+    saving.current = true;
+    setIsSaving(true);
+    const details = {
+      name: name.trim(), brand: brand.trim(), flavor_profile: flavorProfile.trim(),
+      spirit_type_id: spiritType.id, capacity_ml: Number(capacity),
     };
-
     const toastId = toast.loading(isEditMode ? "Updating bottle..." : "Adding bottle...");
-
     try {
-      if (isEditMode && editBottle) {
-        // Only update form fields in edit mode (image/barcode are preserved from original)
-        await updateBottle(editBottle.id, {
-          name: bottleData.name,
-          brand: bottleData.brand,
-          flavor_profile: bottleData.flavor_profile,
-          spirit_type_id: bottleData.spirit_type_id,
-          capacity_ml: bottleData.capacity_ml,
-        });
-        toast.success("Bottle updated successfully! 🍾", { id: toastId });
+      if (editBottle) {
+        await updateBottle(editBottle.id, details);
+        toast.success("Bottle updated.", { id: toastId });
         onEditComplete?.();
-      } else {
-        await addBottle(bottleData);
-        
-        // Also register barcode in global registry for other users (only if we have a barcode)
-        if (scannedBarcode) {
-          try {
-            await registerBarcode({
-              barcode: scannedBarcode,
-              name,
-              brand: brand || undefined,
-              flavor_profile: flavorProfile || undefined,
-              capacity_ml: capacity ? Number(capacity) : undefined,
-              spirit_type_name: spiritType.name,
-            });
-            toast.success("Bottle added & barcode registered! 🍾📱", { id: toastId });
-          } catch (regError) {
-            console.error("Error registering barcode:", regError);
-            toast.success("Bottle added! (Barcode registration failed)", { id: toastId });
-          }
-        } else {
-          toast.success("Bottle added successfully! 🍾", { id: toastId });
-        }
-        
-        // Reset for next bottle
-        resetFlow();
+        return;
       }
+      // Keep unrelated QR content out of inventory and product contributions.
+      const isProduct = lookup?.kind === "product" || lookup?.kind === "conflict" || lookup?.found;
+      const offlineRetailCode = lookupFailed && scan && ["UPC_A", "UPC_E", "EAN_8", "EAN_13"].includes(scan.format);
+      const barcode = isProduct || offlineRetailCode ? scan?.rawValue : undefined;
+      await addBottle({ ...details, barcode, image_url: photo?.stored?.url });
+      if (shareProduct && canShare && scan) {
+        try {
+          const productCode = scan.format === "QR_CODE" && lookup?.gtin
+            ? { barcode: lookup.gtin, format: "GTIN14" }
+            : { barcode: scan.rawValue, format: scan.format };
+          await registerBarcode({
+            ...productCode, name: details.name,
+            brand: details.brand, flavor_profile: details.flavor_profile,
+            capacity_ml: details.capacity_ml, spirit_type_name: spiritType.name,
+          });
+          toast.success("Bottle saved and product shared.", { id: toastId });
+        } catch {
+          toast.error("Bottle saved. The catalog contribution failed.", { id: toastId });
+        }
+      } else {
+        toast.success("Bottle saved.", { id: toastId });
+      }
+      resetFlow();
     } catch (error) {
-      console.error(`Error ${isEditMode ? "updating" : "adding"} bottle:`, error);
-      toast.error(`Failed to ${isEditMode ? "update" : "add"} bottle`, { id: toastId });
+      if (error instanceof BottlePhotoExpiredError && photo) {
+        setPhoto({ ...photo, stored: null, stage: "uploadError", error: error.message });
+        setCurrentStep("photo");
+        toast.error(error.message, { id: toastId });
+      } else {
+        toast.error("Bottle could not be saved. Your details are still here.", { id: toastId });
+      }
+    } finally {
+      saving.current = false;
+      setIsSaving(false);
     }
-  };
+  }
 
-  // Navigate to a step
-  const goToStep = (step: StepKey) => {
-    setCurrentStep(step);
-  };
+  const goToStep = (step: StepKey) => setCurrentStep(step);
 
   // Get current step index
   const currentStepIndex = STEPS.findIndex(s => s.key === currentStep);
@@ -546,10 +350,22 @@ const AddBottleForm = ({ editBottle, onEditComplete }: AddBottleFormProps) => {
               <div className="flex items-center gap-3 p-4 bg-emerald-900/20 rounded-xl border border-emerald-500/30">
                 <span className="text-3xl">✅</span>
                 <div className="flex-1">
-                  <p className="text-emerald-400 font-medium">Barcode Scanned</p>
-                  <code className="text-amber-400 font-mono text-lg">{scannedBarcode}</code>
-                  {barcodeFound && (
-                    <p className="text-emerald-400/70 text-sm mt-1">Found in registry - form pre-filled!</p>
+                  <p className="text-emerald-400 font-medium">{scan?.format} read</p>
+                  <code className="break-all text-amber-400 font-mono">{scannedBarcode}</code>
+                  <p role="status" className="text-gray-300 text-sm mt-1">
+                    {lookupPending ? "Checking the product catalog…" :
+                     lookupFailed ? "Catalog unavailable. Your scanned value is still here." :
+                     barcodeFound ? "Product found. Review and save your bottle." :
+                     lookup?.kind === "content" ? "This code contains text or a link. You can continue with bottle details." :
+                     lookup?.kind === "conflict" ? "Catalog records disagree about this code. Review the bottle manually." :
+                     lookup?.kind === "unrecognized" ? "This code could not be verified as a retail product." :
+                     "Product is not yet in the catalog."}
+                  </p>
+                  {lookupFailed && scan && (
+                    <div className="flex gap-4 mt-2 text-sm underline">
+                      <button type="button" onClick={() => void handleBarcodeScan(scan)}>Retry lookup</button>
+                      <button type="button" onClick={() => goToStep("review")}>Continue manually</button>
+                    </div>
                   )}
                 </div>
                 <button
@@ -608,10 +424,11 @@ const AddBottleForm = ({ editBottle, onEditComplete }: AddBottleFormProps) => {
             {/* Navigation */}
             <div className="flex justify-end">
               <ActionButton
-                onClick={() => goToStep("photo")}
+                onClick={() => goToStep(barcodeFound ? "review" : "photo")}
+                disabled={lookupPending}
                 variant="confirm"
               >
-                Next: Photo →
+                {barcodeFound ? "Review bottle →" : "Next: Photo →"}
               </ActionButton>
             </div>
           </div>
@@ -652,122 +469,47 @@ const AddBottleForm = ({ editBottle, onEditComplete }: AddBottleFormProps) => {
               </div>
             )}
 
-            {/* Current photo status */}
-            {imagePreview && importResult?.success ? (
-              <div className="flex items-start gap-4 p-4 bg-emerald-900/20 rounded-xl border border-emerald-500/30">
-                <img
-                  src={imagePreview}
-                  alt="Bottle"
-                  className="h-24 w-24 object-cover rounded-lg border border-emerald-500/30 flex-shrink-0"
-                />
-                <div className="flex-1">
-                  <p className="text-emerald-400 font-medium flex items-center gap-2">
-                    <span>✨</span> Photo Analyzed
-                  </p>
-                  <p className="text-gray-400 text-sm mt-1">
-                    AI has extracted the bottle details. Review them in the next step.
-                  </p>
-                  {importResult.llm_response && (
-                    <details className="mt-2">
-                      <summary className="text-xs text-gray-500 cursor-pointer hover:text-gray-400">
-                        View AI response
-                      </summary>
-                      <p className="mt-2 text-xs text-gray-400 bg-gray-800/50 rounded p-2 whitespace-pre-wrap max-h-32 overflow-y-auto">
-                        {importResult.llm_response}
-                      </p>
-                    </details>
-                  )}
-                </div>
-                <button
-                  onClick={clearPhoto}
-                  className="text-gray-400 hover:text-white p-2 hover:bg-gray-700 rounded-lg transition-colors"
-                  title="Take a different photo"
-                >
-                  🔄
-                </button>
-              </div>
-            ) : imagePreview && aiAnalysisSkipped ? (
-              <div className="flex items-start gap-4 p-4 bg-blue-900/20 rounded-xl border border-blue-500/30">
-                <img
-                  src={imagePreview}
-                  alt="Bottle"
-                  className="h-24 w-24 object-cover rounded-lg border border-blue-500/30 flex-shrink-0"
-                />
-                <div className="flex-1">
-                  <p className="text-blue-400 font-medium flex items-center gap-2">
-                    <span>📸</span> Photo Saved (Manual Entry)
-                  </p>
-                  <p className="text-gray-400 text-sm mt-1">
-                    AI analysis was skipped. Fill in the bottle details manually in the next step.
-                  </p>
-                </div>
-                <button
-                  onClick={clearPhoto}
-                  className="text-gray-400 hover:text-white p-2 hover:bg-gray-700 rounded-lg transition-colors"
-                  title="Take a different photo"
-                >
-                  🔄
-                </button>
-              </div>
-            ) : isAnalyzing || isUploading ? (
-              <div className="border border-amber-500/30 rounded-xl p-8 text-center bg-gray-800/50">
-                {imagePreview && (
-                  <img
-                    src={imagePreview}
-                    alt="Bottle preview"
-                    className="max-h-40 mx-auto rounded-lg mb-4 border border-amber-500/30"
-                  />
-                )}
-                <div className="inline-block animate-spin rounded-full h-10 w-10 border-4 border-amber-500 border-t-transparent mb-4" />
-                <p className="text-amber-400 text-lg">
-                  {isAnalyzing ? "AI is analyzing the bottle..." : "Uploading image..."}
+            {photo ? (
+              <div className="space-y-3 border border-gray-700 rounded-xl p-4 bg-gray-800/50">
+                {imagePreview && <img src={imagePreview} alt="Bottle label" className="max-h-44 rounded-lg" />}
+                <p role="status" className="text-amber-300">
+                  {photo.stage === "uploading" && "Preparing and uploading your photo…"}
+                  {photo.stage === "analyzing" && "Photo saved. Analyzing its label…"}
+                  {photo.stage === "uploadError" && "Photo upload failed."}
+                  {photo.stage === "analysisError" && "Photo saved. Label analysis failed."}
+                  {photo.stage === "ready" && (importResult?.success ? "Photo analyzed." : "Photo saved.")}
                 </p>
-                <p className="text-gray-500 text-sm mt-1">This may take a few seconds</p>
-              </div>
-            ) : importResult && !importResult.success ? (
-              <div className="border border-red-500/30 rounded-xl p-4 bg-red-900/20">
-                <div className="flex items-start gap-4">
-                  {imagePreview && (
-                    <img
-                      src={imagePreview}
-                      alt="Bottle preview"
-                      className="h-20 w-20 object-cover rounded-lg border border-red-500/30 flex-shrink-0"
-                    />
+                {photo.error && <p className="text-red-300 text-sm">{photo.error}</p>}
+                {importResult?.llm_response && (
+                  <details className="text-gray-400 text-sm">
+                    <summary>View AI response</summary>
+                    <p className="whitespace-pre-wrap">{importResult.llm_response}</p>
+                  </details>
+                )}
+                <div className="flex flex-wrap gap-4 text-sm text-amber-300 underline">
+                  {photo.stage === "uploadError" && (
+                    <button onClick={() => void uploadPhoto(photo.file, photo.analyze, photo)}>Retry upload</button>
                   )}
-                  <div className="flex-1">
-                    <p className="text-red-400 font-medium">❌ Analysis Failed</p>
-                    {importResult.error && (
-                      <p className="text-red-300 text-sm mt-1">{importResult.error}</p>
-                    )}
-                    <p className="text-gray-500 text-xs mt-2">
-                      Try a clearer image, or skip AI and enter details manually
-                    </p>
-                    <button
-                      onClick={() => {
-                        setAiAnalysisSkipped(true);
-                        setImportResult(null);
-                        toast.success("📸 Using photo without AI. Fill in details manually.");
-                        setCurrentStep("review");
-                      }}
-                      className="mt-2 text-blue-400 hover:text-blue-300 text-sm underline"
-                    >
-                      Skip AI → Enter manually
+                  {photo.stored && !importResult?.success && !busyPhoto && (
+                    <button onClick={() => void analyzePhoto(photo, ++photoVersion.current)}>
+                      {photo.stage === "analysisError" ? "Retry analysis" : "Analyze this label"}
                     </button>
-                  </div>
-                  <button
-                    onClick={clearPhoto}
-                    className="text-gray-400 hover:text-white p-2"
-                  >
-                    🔄
-                  </button>
+                  )}
+                  {photo.stage === "analysisError" && (
+                    <button onClick={() => {
+                      setPhoto({ ...photo, stage: "ready", error: undefined });
+                      goToStep("review");
+                    }}>Enter details manually</button>
+                  )}
+                  <button onClick={clearPhoto}>Remove photo</button>
                 </div>
               </div>
             ) : (
               <div className="space-y-3">
                 {/* Option 1: Photo with AI Analysis */}
                 <div
-                  onDrop={handleDrop}
-                  onDragOver={handleDragOver}
+                  onDrop={(event) => handleDrop(event, true)}
+                  onDragOver={event => event.preventDefault()}
                   onClick={() => fileInputRef.current?.click()}
                   className="border-2 border-dashed border-amber-500/50 rounded-xl p-6 text-center hover:border-amber-500 hover:bg-amber-500/5 transition-all cursor-pointer"
                 >
@@ -776,7 +518,7 @@ const AddBottleForm = ({ editBottle, onEditComplete }: AddBottleFormProps) => {
                     type="file"
                     accept="image/*"
                     capture="environment"
-                    onChange={handleFileSelect}
+                    onChange={event => handleFileSelect(event, true)}
                     className="hidden"
                   />
                   <div className="text-4xl mb-3">✨📸</div>
@@ -795,6 +537,8 @@ const AddBottleForm = ({ editBottle, onEditComplete }: AddBottleFormProps) => {
 
                 {/* Option 2: Photo without AI */}
                 <div
+                  onDrop={event => handleDrop(event, false)}
+                  onDragOver={event => event.preventDefault()}
                   onClick={() => fileInputNoAiRef.current?.click()}
                   className="border-2 border-dashed border-blue-500/30 rounded-xl p-4 text-center hover:border-blue-500/50 hover:bg-blue-500/5 transition-all cursor-pointer"
                 >
@@ -803,7 +547,7 @@ const AddBottleForm = ({ editBottle, onEditComplete }: AddBottleFormProps) => {
                     type="file"
                     accept="image/*"
                     capture="environment"
-                    onChange={handleFileSelectNoAi}
+                    onChange={event => handleFileSelect(event, false)}
                     className="hidden"
                   />
                   <div className="flex items-center justify-center gap-3">
@@ -871,8 +615,8 @@ const AddBottleForm = ({ editBottle, onEditComplete }: AddBottleFormProps) => {
                         )}
                       </div>
                     ) : (
-                      <div className="w-24 h-24 rounded-lg border-2 border-dashed border-red-500/50 bg-red-900/10 flex items-center justify-center">
-                        <span className="text-red-400 text-2xl">📸</span>
+                      <div className="w-24 h-24 rounded-lg border-2 border-dashed border-gray-500 text-gray-300 text-xs text-center flex items-center justify-center">
+                        {photoOptional ? "Add optional photo" : "Add bottle photo"}
                       </div>
                     )}
                   </div>
@@ -888,9 +632,9 @@ const AddBottleForm = ({ editBottle, onEditComplete }: AddBottleFormProps) => {
                           <svg className="w-4 h-4 text-emerald-400" fill="currentColor" viewBox="0 0 24 24">
                             <path d="M2 4h2v16H2V4zm4 0h1v16H6V4zm3 0h2v16H9V4zm4 0h1v16h-1V4zm3 0h2v16h-2V4zm4 0h2v16h-2V4z"/>
                           </svg>
-                          <span className="text-emerald-400 text-sm font-medium">Barcode Scanned</span>
+                          <span className="text-emerald-400 text-sm font-medium">{lookup?.kind === "content" ? "QR content · excluded from product lookup" : "Code read"}</span>
                         </div>
-                        <code className="text-amber-400 font-mono text-lg group-hover:text-amber-300 transition-colors">
+                        <code className="break-all text-amber-400 font-mono text-lg group-hover:text-amber-300 transition-colors">
                           {scannedBarcode}
                         </code>
                         {barcodeFound && (
@@ -927,16 +671,9 @@ const AddBottleForm = ({ editBottle, onEditComplete }: AddBottleFormProps) => {
 
                 {/* Status indicators */}
                 <div className="flex gap-2 mt-3 pt-3 border-t border-gray-700">
-                  <div className={`flex items-center gap-1.5 text-xs px-2 py-1 rounded-full ${
-                    imagePreview && importResult?.success 
-                      ? "bg-emerald-900/30 text-emerald-400" 
-                      : imagePreview && aiAnalysisSkipped
-                        ? "bg-blue-900/30 text-blue-400"
-                        : "bg-red-900/30 text-red-400"
-                  }`}>
-                    <span>{imagePreview && (importResult?.success || aiAnalysisSkipped) ? "✓" : "✗"}</span>
-                    <span>{imagePreview && importResult?.success ? "AI Analyzed" : imagePreview && aiAnalysisSkipped ? "Manual" : "Photo"}</span>
-                  </div>
+                  <span className="text-xs text-gray-300">
+                    {photo?.stored ? "Photo saved" : photo ? "Photo pending" : photoOptional ? "Photo optional" : "Photo required"}
+                  </span>
                   <div className={`flex items-center gap-1.5 text-xs px-2 py-1 rounded-full ${
                     scannedBarcode 
                       ? "bg-emerald-900/30 text-emerald-400" 
@@ -958,7 +695,7 @@ const AddBottleForm = ({ editBottle, onEditComplete }: AddBottleFormProps) => {
                 <input
                   type="text"
                   value={name}
-                  onChange={(e) => setName(e.target.value)}
+                  onChange={e => editFields({ name: e.target.value })}
                   placeholder="Enter Bottle Name"
                   maxLength={64}
                   className="input-amber"
@@ -969,7 +706,7 @@ const AddBottleForm = ({ editBottle, onEditComplete }: AddBottleFormProps) => {
                 <input
                   type="text"
                   value={brand}
-                  onChange={(e) => setBrand(e.target.value)}
+                  onChange={e => editFields({ brand: e.target.value })}
                   placeholder="Enter Brand"
                   className="input-amber"
                 />
@@ -979,7 +716,7 @@ const AddBottleForm = ({ editBottle, onEditComplete }: AddBottleFormProps) => {
                 <input
                   type="text"
                   value={flavorProfile}
-                  onChange={(e) => setFlavorProfile(e.target.value)}
+                  onChange={e => editFields({ flavorProfile: e.target.value })}
                   placeholder="Enter Flavor Profile"
                   className="input-amber"
                 />
@@ -988,7 +725,7 @@ const AddBottleForm = ({ editBottle, onEditComplete }: AddBottleFormProps) => {
                 <label className="text-gray-400 text-sm mb-1 block">Spirit Type *</label>
                 <SpiritTypeSelect
                   selectedSpiritType={spiritType}
-                  onSpiritTypeChange={setSpiritType}
+                  onSpiritTypeChange={value => editFields({ spiritType: value })}
                 />
               </div>
               <div>
@@ -996,12 +733,19 @@ const AddBottleForm = ({ editBottle, onEditComplete }: AddBottleFormProps) => {
                 <input
                   type="number"
                   value={capacity}
-                  onChange={(e) => setCapacity(e.target.value ? Number(e.target.value) : "")}
+                  onChange={e => editFields({ capacity: e.target.value ? Number(e.target.value) : "" })}
                   placeholder="Enter Capacity (ml)"
                   className="input-amber"
                 />
               </div>
             </div>
+
+            {canShare && (
+              <label className="flex items-start gap-2 text-sm text-gray-300">
+                <input type="checkbox" checked={shareProduct} onChange={event => setShareProduct(event.target.checked)} />
+                Share these product details with the barcode catalog for other users.
+              </label>
+            )}
 
             {/* Action Buttons */}
             <div className="flex gap-3 mt-6">
@@ -1013,7 +757,7 @@ const AddBottleForm = ({ editBottle, onEditComplete }: AddBottleFormProps) => {
                   ← Back
                 </ActionButton>
               )}
-              <ActionButton onClick={handleSubmit} variant="confirm" size="lg">
+              <ActionButton onClick={handleSubmit} disabled={isSaving || busyPhoto || lookupPending} variant="confirm" size="lg">
                 {isEditMode ? "Update Bottle" : "Save Bottle"}
               </ActionButton>
               {isEditMode && onEditComplete && (
@@ -1044,23 +788,17 @@ const AddBottleForm = ({ editBottle, onEditComplete }: AddBottleFormProps) => {
     <div className="flex flex-col items-center">
       <PageHeader title={isEditMode ? "Edit Bottle" : "Add New Bottle"} />
 
-      {/* Step Slider */}
-      {renderStepSlider()}
-
-      {/* Step Content */}
-      <div className="w-full">
-        {renderStepContent()}
-      </div>
+      <fieldset disabled={isSaving} className="min-w-0 w-full">
+        {renderStepSlider()}
+        <div className="w-full">{renderStepContent()}</div>
+      </fieldset>
 
       {/* Barcode Scanner Modal */}
       {showScanner && (
         <BarcodeScanner
           onScan={handleBarcodeScan}
-          onError={(error) => {
-            toast.error(error);
-            setShowScanner(false);
-          }}
-          onClose={() => setShowScanner(false)}
+          onError={handleScannerError}
+          onClose={handleScannerClose}
         />
       )}
     </div>

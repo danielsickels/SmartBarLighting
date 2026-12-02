@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from copy import deepcopy
 from typing import Dict, List, Any, Optional, Callable
 from dataclasses import dataclass
 from ollama import AsyncClient
@@ -11,11 +12,11 @@ logger = logging.getLogger(__name__)
 
 class BottleImportData(BaseModel):
     """Data extracted from bottle image analysis"""
-    name: str
-    brand: str
-    flavor_profile: str
-    capacity_ml: int
-    spirit_type: str
+    name: str | None = None
+    brand: str | None = None
+    flavor_profile: str | None = None
+    capacity_ml: int | None = None
+    spirit_type: str | None = None
 
 
 @dataclass
@@ -32,7 +33,7 @@ IMPORT_BOTTLE_TOOL = {
     "type": "function",
     "function": {
         "name": "import_bottle",
-        "description": "Import a bottle into the database with extracted information from the image",
+        "description": "Suggest bottle fields visible on the label. Omit unknown fields for human review.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -46,7 +47,7 @@ IMPORT_BOTTLE_TOOL = {
                 },
                 "flavor_profile": {
                     "type": "string",
-                    "description": "Flavor notes and characteristics (Be direct, attempt to research the bottle, and do not state anything except flavor notes like e.g. 'smooth, vanilla, oak' or 'citrus, herbal, bitter')"
+                    "description": "Flavor notes printed on the label, when visible"
                 },
                 "capacity_ml": {
                     "type": "integer",
@@ -54,11 +55,10 @@ IMPORT_BOTTLE_TOOL = {
                 },
                 "spirit_type": {
                     "type": "string",
-                    "enum": ["Vodka", "Whiskey", "Rum", "Gin", "Tequila", "Brandy", "Liqueur", "Wine", "Beer", "Other"],
-                    "description": "Type/category of spirit"
+                    "description": "Choose a listed category only when the label supports it. Leave empty when ambiguous."
                 }
             },
-            "required": ["name", "brand", "flavor_profile", "capacity_ml", "spirit_type"]
+            "required": []
         }
     }
 }
@@ -147,7 +147,9 @@ class OllamaService:
         logger.error("All retries failed")
         return None, last_response
     
-    async def analyze_bottle_image(self, image_base64: str) -> BottleAnalysisResult:
+    async def analyze_bottle_image(
+        self, image_base64: str, spirit_types: list[str]
+    ) -> BottleAnalysisResult:
         """
         Analyze a bottle image using Ollama's vision model with tool calling.
         
@@ -160,17 +162,18 @@ class OllamaService:
         messages = [
             {
                 "role": "user",
-                "content": "Deeply analyze this bottle image and extract the bottle information to import it into a database. Use the import_bottle tool to submit the extracted data.",
+                "content": "Read the bottle label and use the import_bottle tool to suggest visible details. Omit unreadable fields. If a broad category fits multiple options, leave the spirit type empty.",
                 "images": [image_base64]
             }
         ]
         
-        tools = [IMPORT_BOTTLE_TOOL]
+        tool = deepcopy(IMPORT_BOTTLE_TOOL)
+        tool["function"]["parameters"]["properties"]["spirit_type"]["enum"] = [*spirit_types, ""]
         
         try:
             response, last_response = await self.call_with_retries(
                 messages=messages,
-                tools=tools,
+                tools=[tool],
                 check_func=self.check_tool_calls,
                 options={"num_predict": 500, "temperature": 0.2},
                 retries=3
@@ -194,6 +197,13 @@ class OllamaService:
             logger.info(f"Bottle analysis result: {arguments}")
             
             bottle_data = BottleImportData(**arguments)
+            if bottle_data.spirit_type:
+                owned_types = {name.casefold(): name for name in spirit_types}
+                bottle_data.spirit_type = owned_types.get(bottle_data.spirit_type.strip().casefold())
+            else:
+                bottle_data.spirit_type = None
+            if not any(bottle_data.model_dump().values()):
+                return BottleAnalysisResult(success=False, error="No bottle details could be read from this label.")
             
             return BottleAnalysisResult(
                 success=True,

@@ -38,16 +38,19 @@ export interface BottleImportResult {
 
 export interface ImageUploadResult {
   success: boolean;
-  url?: string;  // Public URL of the uploaded image in MinIO
+  url?: string;  // Short-lived display URL, also accepted when saving the bottle
   object_name?: string;  // MinIO object path
   error?: string;
 }
+
+export class BottlePhotoExpiredError extends Error {}
 
 export const fetchBottle = async (id: number): Promise<Bottle | null> => {
   try {
     const headers = await getHeaders();
     const res = await fetch(`${API_ENDPOINTS.BOTTLES}/${id}`, {
       headers,
+      cache: "no-store",
     });
     if (!res.ok) {
       throw new Error("Bottle not found");
@@ -90,6 +93,12 @@ export const addBottle = async (bottle: BottleCreate): Promise<Bottle> => {
     });
 
     if (!res.ok) {
+      if (res.status === 409) {
+        const error = await res.json();
+        if (error.detail?.code === "photo_expired") {
+          throw new BottlePhotoExpiredError("The photo upload expired. Retry the upload before saving.");
+        }
+      }
       throw new Error("Failed to add bottle");
     }
 
@@ -160,13 +169,13 @@ export const fetchAllBottles = async (
 };
 
 export const importBottleFromImage = async (
-  imageBase64: string
+  objectName: string
 ): Promise<BottleImportResult> => {
   const headers = await getHeaders();
   const res = await fetch(API_ENDPOINTS.BOTTLE_IMPORT, {
     method: "POST",
     headers,
-    body: JSON.stringify({ image_base64: imageBase64 }),
+    body: JSON.stringify({ object_name: objectName }),
   });
 
   if (!res.ok) {
@@ -178,11 +187,8 @@ export const importBottleFromImage = async (
 };
 
 /**
- * Upload a bottle image to MinIO object storage.
- * Returns a public URL that can be used when creating or updating a bottle.
- * 
- * @param imageBase64 - Base64 encoded image data (with or without data URL prefix)
- * @returns ImageUploadResult with the public URL of the uploaded image
+ * Upload a label as a draft. The object name identifies it for analysis and
+ * its signed display URL can be submitted with the bottle to keep the photo.
  */
 export const uploadBottleImage = async (
   imageBase64: string

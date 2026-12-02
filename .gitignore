@@ -1,8 +1,12 @@
 __pycache__/
 
-# Environment variables
-app/.env
+# Local configuration and SQLite inventory
+/.env
+/app/.env
+/.smartbar-data/
+/bottles.db
+/bottles.db-*
 
-# front-end env variables
+# Frontend environment variables
 bottles-app/.env.local
 bottles-app/.env.production

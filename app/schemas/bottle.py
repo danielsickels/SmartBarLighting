@@ -43,6 +43,6 @@ class ImageUploadRequest(BaseModel):
 class ImageUploadResponse(BaseModel):
     """Response schema for image upload"""
     success: bool
-    url: Optional[str] = None  # Public URL of the uploaded image
+    url: Optional[str] = None  # Short-lived display URL, also accepted by bottle create/update
     object_name: Optional[str] = None  # MinIO object name/path
     error: Optional[str] = None

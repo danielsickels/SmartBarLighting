@@ -1,0 +1,14 @@
+**
+!Dockerfile
+!pyproject.toml
+!poetry.lock
+!alembic.ini
+!start-api.sh
+!app/
+!app/**
+!migrations/
+!migrations/**
+**/.env
+**/.env.*
+**/__pycache__
+**/*.pyc

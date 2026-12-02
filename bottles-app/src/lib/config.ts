@@ -1,8 +1,12 @@
 // API Configuration
-export const API_BASE_URL =
+const defaultApiBaseUrl =
   process.env.NODE_ENV === "production"
     ? "https://backend-barapp.dannysickels.com"
     : "http://localhost:8000";
+
+export const API_BASE_URL = (
+  process.env.NEXT_PUBLIC_API_BASE_URL?.trim() || defaultApiBaseUrl
+).replace(/\/+$/, "");
 
 export const API_ENDPOINTS = {
   AUTH: {

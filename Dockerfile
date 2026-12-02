@@ -7,13 +7,17 @@ WORKDIR /app
 RUN pip install poetry
 
 # Copy dependency files
-COPY pyproject.toml /app/
+COPY pyproject.toml poetry.lock /app/
 
-# Generate lock file and install dependencies
-RUN poetry lock && poetry install --no-root
+# Install the dependency versions committed with the application
+RUN poetry install --no-root
 
 # Copy app source
 COPY app/ /app/app
+COPY alembic.ini /app/
+COPY migrations/ /app/migrations/
+COPY start-api.sh /usr/local/bin/start-api
+ENTRYPOINT ["sh", "/usr/local/bin/start-api"]
 
 # Expose port
 EXPOSE 8000
