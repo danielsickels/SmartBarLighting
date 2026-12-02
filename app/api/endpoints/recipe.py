@@ -46,8 +46,8 @@ def get_recipe(
     db: Session = Depends(get_db), 
     current_user: User = Depends(get_current_user)
 ):
-    recipe = RecipeService.get_recipe(db=db, recipe_id=recipe_id)
-    if not recipe or recipe.user_id != current_user.id:
+    recipe = RecipeService.get_recipe(db=db, recipe_id=recipe_id, user_id=current_user.id)
+    if not recipe:
         raise RecipeNotFoundException(recipe_id)
     return recipe
 
@@ -62,13 +62,14 @@ def update_recipe(
         updated_recipe = RecipeService.update_recipe(
             db=db, recipe_id=recipe_id, recipe_in=recipe, user_id=current_user.id
         )
-        if not updated_recipe:
-            raise RecipeNotFoundException(recipe_id)
-        return updated_recipe
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Unexpected error: {str(e)}")
+
+    if not updated_recipe:
+        raise RecipeNotFoundException(recipe_id)
+    return updated_recipe
 
 @router.delete("/{recipe_id}")
 def delete_recipe(

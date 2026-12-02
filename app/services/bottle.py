@@ -1,80 +1,54 @@
 import logging
+import time
 from typing import Optional
 from sqlalchemy.orm import Session
 from app.db.models.bottle import Bottle
+from app.db.models.draft_photo import DraftPhoto
 from app.db.models.spirit_type import SpiritType
 from app.schemas.bottle import BottleCreate, BottleUpdate
-from app.services.storage import get_storage_service, UploadResult
+from app.services.draft_photos import DRAFT_LIFETIME_SECONDS, adopt_photo
+from app.services.storage import (
+    UploadResult, decode_image_base64, get_storage_service, image_extension,
+    owned_object_from_url, resolve_photo_reference,
+)
 
 logger = logging.getLogger(__name__)
 
 
 def _is_base64_data(data: str) -> bool:
-    """Check if the string is base64 data (vs a URL)"""
-    if not data:
-        return False
-    # Base64 data URLs start with "data:" or are raw base64
-    return data.startswith('data:') or (
-        not data.startswith('http://') and 
-        not data.startswith('https://') and
-        len(data) > 100  # Base64 data is typically much longer than URLs
-    )
+    # Raw encodings of the JPEG, PNG, GIF and WebP signatures supported by storage.
+    return data.startswith(('data:', '/9j/', 'iVBORw0K', 'R0lGOD', 'UklGR'))
+
+
+class PhotoStorageUnavailable(Exception):
+    """Photo storage failed before inventory changes were committed."""
 
 
 class BottleService:
     @staticmethod
-    def _process_image(image_data: Optional[str], user_id: int) -> Optional[str]:
-        """
-        Process image data - upload to MinIO if it's base64, return URL otherwise.
-        
-        Args:
-            image_data: Either base64 data or an existing URL
-            user_id: User ID for organizing uploads
-            
-        Returns:
-            MinIO URL if uploaded, original URL if already a URL, or None
-        """
-        if not image_data:
-            return None
-        
-        # If it's already a URL (not base64), return as-is
-        if not _is_base64_data(image_data):
-            return image_data
-        
-        # Upload base64 data to MinIO
-        try:
-            storage = get_storage_service()
-            result = storage.upload_image_from_base64(image_data, user_id)
-            
-            if result.success:
-                logger.info(f"Uploaded image to MinIO: {result.url}")
-                return result.url
-            else:
-                logger.error(f"Failed to upload image to MinIO: {result.error}")
-                # Return None on failure - don't store base64 in DB
-                return None
-        except Exception as e:
-            logger.error(f"Error processing image upload: {e}")
-            return None
-    
+    def _process_image(db: Session, image_data: str, user_id: int) -> str:
+        image_url = resolve_photo_reference(image_data, user_id)
+        if _is_base64_data(image_url):
+            result = BottleService.upload_bottle_image(image_url, user_id, db)
+            if not result.success or not result.url:
+                raise PhotoStorageUnavailable("The photo could not be stored. Retry the upload.")
+            image_url = result.url
+        key = owned_object_from_url(image_url, user_id)
+        if key:
+            adopt_photo(db, key, image_url, user_id)
+        return image_url
+
     @staticmethod
-    def _cleanup_old_image(old_url: Optional[str]) -> None:
-        """
-        Delete old image from MinIO if it exists.
-        
-        Args:
-            old_url: The URL of the old image to delete
-        """
-        if not old_url:
+    def _cleanup_old_image(db: Session, old_url: Optional[str], user_id: int) -> None:
+        """After commit, remove an owned upload only if no bottle still references it."""
+        object_name = owned_object_from_url(old_url, user_id)
+        if not object_name:
             return
-        
+
         try:
-            storage = get_storage_service()
-            if storage.is_minio_url(old_url):
-                object_name = storage.extract_object_name_from_url(old_url)
-                if object_name:
-                    storage.delete_image(object_name)
-                    logger.info(f"Deleted old image from MinIO: {object_name}")
+            reference = db.query(Bottle.id).filter(Bottle.image_url == old_url).first()
+            if reference is None:
+                get_storage_service().delete_image(object_name)
         except Exception as e:
             logger.error(f"Error cleaning up old image: {e}")
     
@@ -90,7 +64,7 @@ class BottleService:
         # Process image - upload to MinIO if base64
         if bottle_data.get('image_url'):
             bottle_data['image_url'] = BottleService._process_image(
-                bottle_data['image_url'], 
+                db, bottle_data['image_url'],
                 user_id
             )
         
@@ -102,8 +76,10 @@ class BottleService:
 
     @staticmethod
     def get_bottles(db: Session, user_id: int, spirit_type_id: Optional[int] = None):
-        bottles = db.query(Bottle).filter(Bottle.user_id == user_id).all()
-        return bottles
+        query = db.query(Bottle).filter(Bottle.user_id == user_id)
+        if spirit_type_id is not None:
+            query = query.filter(Bottle.spirit_type_id == spirit_type_id)
+        return query.all()
 
     @staticmethod
     def get_bottle(db: Session, bottle_id: int, user_id: int = None):
@@ -130,17 +106,14 @@ class BottleService:
         # Get update data
         update_data = bottle_in.model_dump(exclude_unset=True)
         
-        # Process image update
-        if 'image_url' in update_data and update_data['image_url']:
+        old_image_url = bottle.image_url
+        if update_data.get('image_url') and update_data['image_url'] != old_image_url:
             new_image_url = BottleService._process_image(
-                update_data['image_url'], 
+                db, update_data['image_url'],
                 user_id
             )
-            
-            # If we successfully uploaded a new image, delete the old one
-            if new_image_url and bottle.image_url:
-                BottleService._cleanup_old_image(bottle.image_url)
-            
+            if not new_image_url:
+                raise ValueError("Could not store the replacement photo. The original photo was kept.")
             update_data['image_url'] = new_image_url
         
         # Update only provided fields
@@ -149,35 +122,36 @@ class BottleService:
 
         db.commit()
         db.refresh(bottle)
+        if old_image_url != bottle.image_url:
+            BottleService._cleanup_old_image(db, old_image_url, user_id)
         return bottle
 
     @staticmethod
     def delete_bottle(db: Session, bottle_id: int, user_id: int):
         bottle = db.query(Bottle).filter(Bottle.id == bottle_id, Bottle.user_id == user_id).first()
         if bottle:
-            # Clean up image from MinIO
-            if bottle.image_url:
-                BottleService._cleanup_old_image(bottle.image_url)
-            
+            old_image_url = bottle.image_url
             db.delete(bottle)
             db.commit()
+            BottleService._cleanup_old_image(db, old_image_url, user_id)
             return True
         return False
     
     @staticmethod
-    def upload_bottle_image(image_base64: str, user_id: int) -> UploadResult:
-        """
-        Upload a bottle image to MinIO without associating it with a bottle yet.
-        
-        Useful for uploading images before creating/updating a bottle,
-        or for the AI import flow.
-        
-        Args:
-            image_base64: Base64 encoded image data
-            user_id: User ID for organizing uploads
-            
-        Returns:
-            UploadResult with success status, URL, and object name
-        """
-        storage = get_storage_service()
-        return storage.upload_image_from_base64(image_base64, user_id)
+    def upload_bottle_image(image_base64: str, user_id: int, db: Session) -> UploadResult:
+        data = decode_image_base64(image_base64)
+        extension = image_extension(data)
+        try:
+            storage = get_storage_service()
+        except Exception as exc:
+            raise PhotoStorageUnavailable("Photo storage is unavailable. Retry the upload.") from exc
+        key = storage.generate_object_name(user_id, extension)
+        # Reserve before writing to MinIO. If the process stops after a PUT
+        # or a bottle transaction rolls back, the sweeper still knows the key.
+        db.add(DraftPhoto(
+            object_name=key,
+            image_url=storage.get_public_url(key),
+            expires_at=int(time.time()) + DRAFT_LIFETIME_SECONDS,
+        ))
+        db.commit()
+        return storage.upload_image_from_bytes(data, user_id, object_name=key)

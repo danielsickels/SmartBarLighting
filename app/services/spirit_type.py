@@ -1,6 +1,11 @@
 from sqlalchemy.orm import Session
+from app.db.models.bottle import Bottle
 from app.db.models.spirit_type import SpiritType
 from app.schemas.spirit_type import SpiritTypeCreate
+
+class SpiritTypeInUse(ValueError):
+    pass
+
 
 class SpiritTypeService:
     @staticmethod
@@ -47,6 +52,8 @@ class SpiritTypeService:
     def delete_spirit_type(db: Session, spirit_type_id: int, user_id: int) -> bool:
         spirit_type = db.query(SpiritType).filter(SpiritType.id == spirit_type_id, SpiritType.user_id == user_id).first()
         if spirit_type:
+            if db.query(Bottle.id).filter(Bottle.spirit_type_id == spirit_type_id).first():
+                raise SpiritTypeInUse("Reassign the bottles using this spirit type before deleting it.")
             db.delete(spirit_type)
             db.commit()
             return True

@@ -14,21 +14,52 @@ While I was used to working with Next.js in my _[portfolio website](https://gith
 **Cocktail Recipes**: Store and manage your favorite cocktail recipes, complete with ingredients and preparation steps.
 Future Enhancement: Integration with a lighting display to highlight the location of specific bottles in your bar.
 
-## Installation
-To set up the SmartBarLighting application locally, follow these steps:
+## Local development
 
-### Clone the Repository:
-```git clone https://github.com/danielsickels/SmartBarLighting.git```  
-```cd SmartBarLighting```
-### Set Up the Environment:
-Ensure you have Docker installed on your system, and necessary dependencies.  
+Install Docker with Compose v2, OpenSSL, Python 3, and a Node.js version supported by Next.js 16. From the repository root, start the API and private MinIO storage together.
 
-Run the local development script to build and start the application:
-```bash ./local-dev.sh```, this will begin the backend server.
-You will also need to ```cd /bottles-app```
-From here, please run ```bash run.sh```, this will start up the frontend.
-### Access the Application:
-Once running, access the application via ```http://localhost:3000``` in your web browser to view the application running locally.  
+```sh
+sh local-dev.sh
+```
+
+On first use, the script prepares the SQLite data directory, generates MinIO administrator credentials in `.env`, and writes the API settings and a separate storage account to `app/.env`. Keep these files for subsequent runs. The API is available at `http://localhost:8000`. Label analysis additionally requires an Ollama server running the vision model configured by `OLLAMA_HOST` and `OLLAMA_MODEL` in `app/.env`; manual bottle entry and photo storage work independently of Ollama.
+
+In a second terminal, start the frontend and visit `http://localhost:3000`.
+
+```sh
+cd bottles-app
+npm ci --legacy-peer-deps
+npm run dev
+```
+
+### Storage configuration and upgrades
+
+The first Compose build compiles the pinned MinIO server and client from source. Upstream ships the server's security fix as a source release. [MinIO release notes](https://github.com/minio/minio/releases/tag/RELEASE.2025-10-15T17-29-55Z)
+
+Compose provisions the configured bottle-photo bucket, removes its anonymous read policy, and gives the API a separate storage account for that bucket. Keep production administrator credentials in your deployment's secret store. For MinIO managed outside Compose, provision a dedicated private bucket and a dedicated application identity with no existing broader grants before starting the API. Use the policy in `bootstrap-minio.sh` as the reference. It grants bucket location and listing access, plus object reads, writes, deletes and multipart upload cancellation under `bottles/`. Revoke anonymous access on this bucket when upgrading from the public-photo setup.
+
+Existing installations keep their configuration files. In the project-root `.env`, set `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` for the local MinIO administrator. In `app/.env`, set `MINIO_ACCESS_KEY` and `MINIO_SECRET_KEY` to a separate application account. Replace any old default passwords with independently generated values (for example, run `openssl rand -hex 32` for each). Keep `MINIO_BUCKET_NAME` set to the bucket containing the existing photos. If previous releases stored URLs, retain their original origin and path prefix in `MINIO_PUBLIC_URL` so the API can recognize those references. For the old Compose default this is `http://localhost:9000`.
+
+Photos are delivered through the API using short-lived links for a single object. Configure `BACKEND_URL` as the browser-reachable API origin, including its path prefix if the reverse proxy uses one. Use HTTPS for deployments and omit photo ticket query strings from ingress and access logs. An unclaimed upload expires after 24 hours. The API checks for expired uploads on startup and hourly. If a form stays open past expiry, retry the upload before saving.
+
+### Test the camera on a phone or tablet
+
+Serve the frontend and API over HTTPS with a certificate the device trusts. Point `NEXT_PUBLIC_API_BASE_URL` in `bottles-app/.env.local` and `BACKEND_URL` in `app/.env` at the device-reachable HTTPS API address. Set `FRONTEND_URL` to the HTTPS frontend origin, including its port, then restart the services. For a production frontend image, pass `--build-arg NEXT_PUBLIC_API_BASE_URL=...` at build time. A reverse proxy running on the Docker host can reach the API via its loopback port. The browser needs access to the frontend and API only.
+
+### Database upgrades
+
+The API image runs `poetry run python -m app.db.migrate` before starting the
+server. When running Uvicorn directly, run that command first from the
+repository root, using the same `DATABASE_URL` as the API.
+
+Compose stores SQLite data, journal and WAL files in `.smartbar-data/` on the host. On the first local launch, the launcher takes a consistent SQLite snapshot of an existing default `bottles.db` into this directory. Later launches reuse that snapshot. Stop any other processes writing to the old database before switching to the new copy. Back up the active database in `.smartbar-data/` after the switch.
+
+If you use a custom `DATABASE_URL`, explicitly set `COMPOSE_DATABASE_URL` in your configuration to the database's in-container location and mount its directory in Compose. For example, a database named `inventory.db` placed in `.smartbar-data/` uses `sqlite:////var/lib/smartbar/inventory.db`. Use a consistent SQLite backup to move an existing custom database there.
+
+Before upgrading an existing bar, take a consistent backup of its SQLite
+database. The upgrade recognizes supported pre-Alembic schemas and preserves
+the existing inventory. If it reports an unfamiliar schema, inspect a copy
+against the migration history before assigning any revision.
   
 ## Usage
 **Fetch All Bottles**: Navigate to the "Fetch All Bottles" section to see all current bottles in your database.  

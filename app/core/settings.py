@@ -18,12 +18,12 @@ class Settings(BaseSettings):
     OLLAMA_MODEL: str
     
     # MinIO Object Storage Configuration
-    MINIO_ENDPOINT: str  # e.g., "localhost:9000" or "minio.example.com"
-    MINIO_ACCESS_KEY: str
-    MINIO_SECRET_KEY: str
+    MINIO_ENDPOINT: str | None = None
+    MINIO_ACCESS_KEY: str | None = None
+    MINIO_SECRET_KEY: str | None = None
     MINIO_BUCKET_NAME: str = "bottle-images"
     MINIO_SECURE: bool = False  # Set to True for HTTPS
-    MINIO_PUBLIC_URL: str | None = None  # Public URL for accessing images (optional, for CDN/proxy)
+    MINIO_PUBLIC_URL: str | None = None  # Historical origin used in persisted photo references
 
     class Config:
         env_file = "./app/.env"

@@ -5,7 +5,7 @@ from pydantic import BaseModel
 
 from app.db.session import get_db
 from app.schemas.spirit_type import SpiritTypeCreate, SpiritTypeResponse
-from app.services.spirit_type import SpiritTypeService
+from app.services.spirit_type import SpiritTypeService, SpiritTypeInUse
 from app.core.dependencies import get_current_user
 from app.db.models.user import User
 
@@ -55,9 +55,9 @@ def get_spirit_type(
     """
     Retrieve a single spirit type by ID.
     """
-    spirit_type = SpiritTypeService.get_spirit_type(db=db, spirit_type_id=spirit_type_id)
-    if not spirit_type or spirit_type.user_id != current_user.id:
-        raise HTTPException(status_code=403, detail="Forbidden: Not your spirit type")
+    spirit_type = SpiritTypeService.get_spirit_type(db=db, spirit_type_id=spirit_type_id, user_id=current_user.id)
+    if not spirit_type:
+        raise HTTPException(status_code=404, detail="Spirit type not found")
     return spirit_type
 
 @router.put("/{spirit_type_id}", response_model=SpiritTypeResponse)
@@ -70,13 +70,13 @@ def update_spirit_type(
     """
     Update an existing spirit type.
     """
-    existing_spirit_type = SpiritTypeService.get_spirit_type(db=db, spirit_type_id=spirit_type_id)
-    if not existing_spirit_type or existing_spirit_type.user_id != current_user.id:
-        raise HTTPException(status_code=403, detail="Forbidden: Not your spirit type")
+    existing_spirit_type = SpiritTypeService.get_spirit_type(db=db, spirit_type_id=spirit_type_id, user_id=current_user.id)
+    if not existing_spirit_type:
+        raise HTTPException(status_code=404, detail="Spirit type not found")
     
     try:
         updated_spirit_type = SpiritTypeService.update_spirit_type(
-            db=db, spirit_type_id=spirit_type_id, name=spirit_type.name
+            db=db, spirit_type_id=spirit_type_id, name=spirit_type.name, user_id=current_user.id
         )
         return updated_spirit_type
     except ValueError as e:
@@ -93,11 +93,12 @@ def delete_spirit_type(
     """
     Delete a spirit type by ID.
     """
-    spirit_type = SpiritTypeService.get_spirit_type(db=db, spirit_type_id=spirit_type_id)
-    if not spirit_type or spirit_type.user_id != current_user.id:
-        raise HTTPException(status_code=403, detail="Forbidden: Not your spirit type")
-    
-    success = SpiritTypeService.delete_spirit_type(db=db, spirit_type_id=spirit_type_id)
+    try:
+        success = SpiritTypeService.delete_spirit_type(
+            db=db, spirit_type_id=spirit_type_id, user_id=current_user.id
+        )
+    except SpiritTypeInUse as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not success:
         raise HTTPException(status_code=404, detail="Spirit type not found")
     return {"message": "Spirit type deleted successfully"}

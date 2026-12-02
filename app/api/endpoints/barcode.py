@@ -1,15 +1,17 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from app.db.session import get_db
-from app.schemas.barcode import (
-    BarcodeRegistryCreate,
-    BarcodeRegistryResponse,
-    BarcodeLookupResponse,
-)
-from app.services.barcode import BarcodeService
 from app.core.dependencies import get_current_user
 from app.db.models.user import User
+from app.db.session import get_db
+from app.schemas.barcode import (
+    BarcodeLookupRequest,
+    BarcodeLookupResponse,
+    BarcodeRegistryCreate,
+    BarcodeRegistryResponse,
+)
+from app.services.barcode import BarcodeService, CatalogConflict
+
 
 router = APIRouter()
 
@@ -20,33 +22,17 @@ def lookup_barcode(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """
-    Look up a barcode in the global registry.
-    Returns bottle information if the barcode has been registered.
-    """
-    result = BarcodeService.lookup_barcode(db, barcode)
-    
-    if result:
-        return BarcodeLookupResponse(
-            found=True,
-            data=BarcodeRegistryResponse(
-                id=result.id,
-                barcode=result.barcode,
-                name=result.name,
-                brand=result.brand,
-                flavor_profile=result.flavor_profile,
-                capacity_ml=result.capacity_ml,
-                spirit_type_name=result.spirit_type_name,
-                created_at=result.created_at,
-            ),
-            message="Barcode found in registry"
-        )
-    else:
-        return BarcodeLookupResponse(
-            found=False,
-            data=None,
-            message="Barcode not found. Please take a photo of the bottle to register it."
-        )
+    """Exact lookup for clients that did not retain the symbol format."""
+    return BarcodeService.lookup_barcode(db, barcode)
+
+
+@router.post("/lookup", response_model=BarcodeLookupResponse)
+def lookup_scan(
+    scan: BarcodeLookupRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return BarcodeService.lookup_barcode(db, scan.rawValue, scan.format)
 
 
 @router.post("/register", response_model=BarcodeRegistryResponse)
@@ -55,26 +41,10 @@ def register_barcode(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """
-    Register a barcode with bottle information.
-    This makes the bottle data available to all users who scan this barcode.
-    """
+    """Contribute a new template, or return the existing template without changing it."""
     try:
-        result = BarcodeService.register_barcode(
-            db=db,
-            barcode_data=barcode_data,
-            user_id=current_user.id
-        )
-        return BarcodeRegistryResponse(
-            id=result.id,
-            barcode=result.barcode,
-            name=result.name,
-            brand=result.brand,
-            flavor_profile=result.flavor_profile,
-            capacity_ml=result.capacity_ml,
-            spirit_type_name=result.spirit_type_name,
-            created_at=result.created_at,
-        )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error registering barcode: {str(e)}")
-
+        return BarcodeService.register_barcode(db, barcode_data, current_user.id)
+    except CatalogConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error

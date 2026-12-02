@@ -1,6 +1,11 @@
 import getHeaders from "@/lib/utils";
 import { API_ENDPOINTS } from "@/lib/config";
 
+export interface BarcodeScan {
+  rawValue: string;
+  format: string;
+}
+
 export interface BarcodeRegistryData {
   id: number;
   barcode: string;
@@ -13,6 +18,8 @@ export interface BarcodeRegistryData {
 }
 
 export interface BarcodeLookupResponse {
+  kind: "product" | "content" | "unrecognized" | "conflict";
+  gtin: string | null;
   found: boolean;
   data: BarcodeRegistryData | null;
   message: string | null;
@@ -20,6 +27,7 @@ export interface BarcodeLookupResponse {
 
 export interface BarcodeRegisterRequest {
   barcode: string;
+  format?: string;
   name: string;
   brand?: string;
   flavor_profile?: string;
@@ -31,12 +39,13 @@ export interface BarcodeRegisterRequest {
  * Look up a barcode in the global registry
  */
 export const lookupBarcode = async (
-  barcode: string
+  scan: BarcodeScan
 ): Promise<BarcodeLookupResponse> => {
   const headers = await getHeaders();
-  const res = await fetch(`${API_ENDPOINTS.BARCODE.LOOKUP}/${encodeURIComponent(barcode)}`, {
-    method: "GET",
+  const res = await fetch(API_ENDPOINTS.BARCODE.LOOKUP, {
+    method: "POST",
     headers,
+    body: JSON.stringify(scan),
   });
 
   if (!res.ok) {

@@ -1,35 +1,37 @@
-from pydantic import BaseModel
-from typing import Optional
 from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class BarcodeLookupRequest(BaseModel):
+    rawValue: str = Field(min_length=1, max_length=4096)
+    format: str = Field(min_length=1, max_length=64)
 
 
 class BarcodeRegistryBase(BaseModel):
-    """Base schema for barcode registry entries"""
-    barcode: str
+    barcode: str = Field(min_length=1, max_length=4096)
     name: str
-    brand: Optional[str] = None
-    flavor_profile: Optional[str] = None
-    capacity_ml: Optional[int] = None
-    spirit_type_name: Optional[str] = None
+    brand: str | None = None
+    flavor_profile: str | None = None
+    capacity_ml: int | None = None
+    spirit_type_name: str | None = None
 
 
 class BarcodeRegistryCreate(BarcodeRegistryBase):
-    """Schema for creating a new barcode registry entry"""
-    pass
+    format: str | None = Field(default=None, max_length=64)
 
 
 class BarcodeRegistryResponse(BarcodeRegistryBase):
-    """Schema for barcode registry response"""
+    model_config = ConfigDict(from_attributes=True)
     id: int
-    created_at: Optional[datetime] = None
-
-    class Config:
-        from_attributes = True
+    created_at: datetime | None = None
+    gtin: str | None = None
 
 
 class BarcodeLookupResponse(BaseModel):
-    """Response for barcode lookup"""
     found: bool
-    data: Optional[BarcodeRegistryResponse] = None
-    message: Optional[str] = None
-
+    data: BarcodeRegistryResponse | None = None
+    message: str | None = None
+    kind: Literal["product", "content", "unrecognized", "conflict"]
+    gtin: str | None = None
